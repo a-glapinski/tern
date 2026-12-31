@@ -189,7 +189,8 @@ they say. While Files has focus, ⇧⌘N makes a new folder there instead.
 **Lock session** keeps a session from being closed. With tabs down the side,
 drag a tab onto another session on the same computer to move it there: a gap
 shows where it will go. On an open session's name it goes first; a folded
-session takes it last.
+session takes it last. Sorted by status or name, tabs keep that order, and the
+gap opens where the tab belongs in it.
 
 A new session and its first tab share a name. While that tab is alone,
 **Rename session…** (also available from the tab) names the window,

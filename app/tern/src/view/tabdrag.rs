@@ -27,7 +27,8 @@
 //! drops at the first or last place; from there each group it enters takes
 //! it, and between groups the last one keeps it ([`other_group`]). In a
 //! sorted list ([`vtabs::ordered`]) that and tearing off are all a drag does:
-//! its own session's tabs stay put.
+//! its own session's tabs stay put, and another session's gap opens where
+//! the sorting will list the tab, wherever in the group it is held.
 //!
 //! Released more than [`EDGE`] px outside the window across the edge away
 //! from its list (above or below a tab bar, left or right of a vertical
@@ -188,6 +189,9 @@ struct Press {
 	/// The session's tabs in the list (a session's drag: its host's
 	/// groups), as laid out (measured on lifting and after a rebuild).
 	slots:        Vec<Slot>,
+	/// Where the held tab's box started when it lifted: over another session
+	/// the card keeps to the pointer from there, whatever moves its slot.
+	home:         Option<f32>,
 	/// The held tab's slot.
 	from:         usize,
 	/// The slot it would drop into.
@@ -211,8 +215,8 @@ struct Target {
 	space: u64,
 	/// Its group.
 	group: NavGroupHandle,
-	/// The tab's place among the rows the group shows; `None` in a folded
-	/// group, which takes it at its end.
+	/// The gap's place among the rows the group shows; `None` in a folded
+	/// group, which takes the tab at its end.
 	nth:   Option<usize>,
 }
 
@@ -373,6 +377,7 @@ fn start(app: &mut Tern, list: List, what: What, id: u64, space: u64, ev: &Event
 		lifted: false,
 		moved: false,
 		slots: Vec::new(),
+		home: None,
 		from: 0,
 		to: 0,
 		over: None,
@@ -736,6 +741,7 @@ fn place(app: &mut Tern) {
 	let scroll = app.ui.node(host).scroll[along] - p.scroll_start;
 	let travel = p.zoom.local(p.at[along] - p.start[along] + scroll);
 	let (from, held) = (p.from, p.slots[p.from]);
+	let card = *p.home.get_or_insert(held.start) + travel;
 	// The list's extent from every slot: the first and last slot need not
 	// be its ends (tabs measured while they move), and bounds taken from
 	// them crossed.
@@ -764,16 +770,35 @@ fn place(app: &mut Tern) {
 			.map(|(id, node)| measure(app, &p, host, id, node))
 			.collect()
 	});
+	// The tabs it passed close up by its length and the gap between tabs.
+	let gap = [p.slots.as_slice(), rows.as_slice()]
+		.into_iter()
+		.find_map(|slots| match slots {
+			[a, b, ..] => Some((b.start - (a.start + a.size)).max(0.0)),
+			_ => None,
+		})
+		.unwrap_or_default();
+	let step = held.size + gap;
 	let target = group.map(|(space, group)| Target {
 		space,
 		group,
-		// By where the rows are laid out, not where they show, so the gap
-		// they open never moves its own boundaries.
 		nth: (!group.collapsed(&app.ui)).then(|| {
-			rows
-				.iter()
-				.take_while(|row| held.start + travel > row.center())
-				.count()
+			if !vtabs::ordered(app) {
+				return vtabs::sorted_after(app, p.id, rows.iter().map(|row| row.id));
+			}
+			// On its name the tab goes first, also while a gap that closes
+			// still shows the name off its place, and it stays first over
+			// the gap that opens under the name's place.
+			let on_name = p.at.y < app.ui.rect_now(group.head).raw().bottom();
+			let first = p
+				.target
+				.is_some_and(|t| t.space == space && t.nth == Some(0));
+			if on_name || first && p.at.y < below(app, host, group.head) + p.zoom.window(step) {
+				return 0;
+			}
+			// By where the rows are laid out, not where they show, so the
+			// gap they open never moves its own boundaries.
+			rows.iter().take_while(|row| card > row.center()).count()
 		}),
 	});
 	aim(&mut app.ui, &mut p, target);
@@ -785,21 +810,16 @@ fn place(app: &mut Tern) {
 	}
 	// Over a session that takes it the card leaves its own group for the
 	// pointer.
-	let shown = if target.is_some() { travel } else { offset };
+	let shown = if target.is_some() {
+		card - held.start
+	} else {
+		offset
+	};
 	if (p.to != from || target.is_some() || tearing) && !p.moved {
 		// A drag now, so the release selects nothing.
 		p.moved = true;
 		app.ui.deny_click();
 	}
-	// The tabs it passed close up by its length and the gap between tabs.
-	let gap = [p.slots.as_slice(), rows.as_slice()]
-		.into_iter()
-		.find_map(|slots| match slots {
-			[a, b, ..] => Some((b.start - (a.start + a.size)).max(0.0)),
-			_ => None,
-		})
-		.unwrap_or_default();
-	let step = held.size + gap;
 	let room = target.and_then(|target| make_room(app, &p, host, target, &rows, step));
 	if room.as_ref().is_some_and(|room| room.grows) && !p.room {
 		// What the gap pushes past the list's end can still be scrolled to.
@@ -840,6 +860,13 @@ fn place(app: &mut Tern) {
 	}
 	p.parted = parted;
 	app.tab_drag.press = Some(p);
+}
+
+/// Where element `node` of the vertical list `host` ends in its place,
+/// unshifted (window px).
+fn below(app: &Tern, host: NodeId, node: NodeId) -> f32 {
+	let content = app.ui.rect_now(host).raw().y - app.ui.node(host).scroll.y;
+	content + app.ui.offset_in(node, host).y + app.ui.box_size(node).h
 }
 
 /// Tab (or group) `id`'s element `node` where the last layout placed it in
@@ -1007,9 +1034,10 @@ fn commit(app: &mut Tern, p: Press) {
 }
 
 /// Where a tab dropped in `target`'s group goes among all its session's
-/// tabs, those a filter hides included; `None`: to their end.
+/// tabs, those a filter hides included; `None`: to their end, from where a
+/// sorted list picks its place itself.
 fn place_in(app: &Tern, target: Target) -> Option<usize> {
-	let nth = target.nth?;
+	let nth = target.nth.filter(|_| vtabs::ordered(app))?;
 	let rows = vtabs::rows_of(app, target.space);
 	let s = &app.session;
 	let tabs = s.space_tabs(target.space);
@@ -1724,6 +1752,49 @@ mod tests {
 		assert_eq!(tabs_in(&app, a), [tabs[0], tabs[1], held, tabs[2]]);
 	}
 
+	/// Sorted by name, the gap opens where the tab will be listed, held over
+	/// the session's name or past its tabs, and the drop leaves the
+	/// session's own order as it was: the tab last.
+	#[test]
+	fn a_sorted_session_opens_the_gap_where_the_tab_will_be_listed() {
+		for (name, nth) in [("a", 0), ("m", 1), ("n", 2), ("z", 2)] {
+			for past in [false, true] {
+				let (mut app, [a, b, _]) = stacked([2, 2, 1], &[]);
+				let (held, tabs) = (tabs_in(&app, a)[1], tabs_in(&app, b));
+				// Its own order is not the sorted one; "n" ties with a row.
+				let sorted = [tabs[1], tabs[0]];
+				app.session.name_tab(sorted[0], Some("f"));
+				app.session.name_tab(sorted[1], Some("n"));
+				app.session.name_tab(held, Some(name));
+				vtabs::sort_by(&mut app, crate::settings::TabSorting::Name);
+				run(&mut app, 1000.0);
+				let rows = sorted.map(|tab| row_rect(&mut app, tab));
+				let y = if past {
+					rows[1].bottom() - 2.0
+				} else {
+					head_rect(&mut app, b).center().y
+				};
+				let at = lift_row(&mut app, held);
+				move_to(&mut app, (at.x, y));
+				run(&mut app, 500.0);
+				assert_eq!(lit(&app), Some(b));
+				for (i, (tab, was)) in sorted.into_iter().zip(rows).enumerate() {
+					let moved = row_rect(&mut app, tab).y - was.y;
+					assert_eq!(moved > 1.0, i >= nth, "{name}, past: {past}, row {i} moved {moved}");
+				}
+				let_go(&mut app, (at.x, y));
+				assert_eq!(tabs_in(&app, b), [tabs[0], tabs[1], held], "{name}, past: {past}");
+				let mut listed = sorted.to_vec();
+				listed.insert(nth, held);
+				let shown: Vec<u64> = vtabs::rows_of(&app, b)
+					.into_iter()
+					.map(|(id, _)| id)
+					.collect();
+				assert_eq!(shown, listed, "{name}, past: {past}");
+			}
+		}
+	}
+
 	/// The gaps never move a session out from under the pointer: a slow
 	/// drag down the list and back lights each session once each way.
 	#[test]
@@ -1784,6 +1855,74 @@ mod tests {
 			let_go(&mut app, (pushed.x, pushed.y));
 			assert_eq!(tabs_in(&app, c).last(), Some(&held), "after {ms} ms");
 		}
+	}
+
+	/// On an open session's name the tab, held by its top, goes first: let
+	/// go before the name is back from where the last gap pushed it, or once
+	/// it is and the pointer is over the gap under it. Moved on past that
+	/// gap at once, it goes second, whenever it is let go.
+	#[test]
+	fn a_side_tab_let_go_on_a_pushed_open_name_goes_first() {
+		let cases = [
+			(0.0, 0.0, 0),
+			(100.0, 0.0, 0),
+			(500.0, 0.0, 0),
+			(500.0, 1.0, 0),
+			(0.0, 15.0, 1),
+			(100.0, 15.0, 1),
+			(500.0, 15.0, 1),
+		];
+		for (ms, slip, nth) in cases {
+			let (mut app, [a, b, c]) = stacked([2, 1, 2], &[1]);
+			let (held, tabs) = (tabs_in(&app, a)[1], tabs_in(&app, c));
+			let row = row_rect(&mut app, held);
+			let (x, y) = (row.center().x, row.y + 5.0);
+			let (pointer, mods, button) =
+				(Pointer::MOUSE, Modifiers::default(), PointerButton::Primary);
+			send(&mut app, InputEvent::PointerDown { x, y, button, clicks: 1, pointer, mods });
+			let over = head_rect(&mut app, b).center().y;
+			move_to(&mut app, (x, over));
+			run(&mut app, 500.0);
+			assert_eq!(lit(&app), Some(b));
+			let name = head_rect(&mut app, c).bottom() - 4.0;
+			move_to(&mut app, (x, name));
+			assert_eq!(lit(&app), Some(c));
+			move_to(&mut app, (x, name + slip));
+			let previewed = app.tab_drag.press.as_ref().and_then(|p| p.target?.nth);
+			assert_eq!(previewed, Some(nth), "{slip} px on");
+			run(&mut app, ms);
+			let_go(&mut app, (x, name + slip));
+			let mut order = tabs;
+			order.insert(nth, held);
+			assert_eq!(tabs_in(&app, c), order, "after {ms} ms, {slip} px on");
+		}
+	}
+
+	/// The card stays at the pointer, and so does the place it drops into,
+	/// when an agent's activity line comes in above the tab's own place.
+	#[test]
+	#[cfg(native)]
+	fn a_row_growing_mid_drag_leaves_the_card_at_the_pointer() {
+		let (mut app, [a, b, c]) = stacked([2, 1, 1], &[]);
+		app.session.settings.tab_activity = true;
+		app.render();
+		let (tabs, held) = (tabs_in(&app, a), tabs_in(&app, c)[0]);
+		let agent = tabs_in(&app, b)[0];
+		let pane = app.session.tab_by_id(agent).expect("open").focus;
+		// Just short of passing the first tab's center.
+		let to = row_rect(&mut app, tabs[0]).center().y + row_rect(&mut app, held).h / 2.0 - 3.0;
+		let at = lift_row(&mut app, held);
+		move_to(&mut app, (at.x, to));
+		run(&mut app, 500.0);
+		let (card, tall) = (row_rect(&mut app, held), row_rect(&mut app, agent).h);
+		// "Running the checkout tests"
+		let working = b"\x1b]7501;state=working:app=omp:msg=UnVubmluZyB0aGUgY2hlY2tvdXQgdGVzdHM=\x07";
+		vtabs::tests::print_to(&mut app, pane, working);
+		run(&mut app, 500.0);
+		assert!(row_rect(&mut app, agent).h > tall + 10.0, "the agent's row grew");
+		assert!((row_rect(&mut app, held).y - card.y).abs() < 1.0, "the card left the pointer");
+		let_go(&mut app, (at.x, to));
+		assert_eq!(tabs_in(&app, a), [held, tabs[0], tabs[1]]);
 	}
 
 	/// In a list that fills the sidebar, a folded last session a gap pushed

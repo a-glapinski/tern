@@ -525,6 +525,19 @@ pub fn ordered(app: &Tern) -> bool {
 		|| settings.tab_grouping == TabGrouping::Session && settings.tab_sorting == TabSorting::Manual
 }
 
+/// How many of `rows`, the tabs a sorted group shows, tab `tab` goes after
+/// once it joins them: as its session's last, it follows its equals.
+pub fn sorted_after(app: &Tern, tab: u64, rows: impl Iterator<Item = u64>) -> usize {
+	let sort = |id| app.vtabs.shown.get(&id).map(|listed| &listed.sort.shown);
+	let held = sort(tab);
+	rows
+		.take_while(|&row| match (sort(row), held) {
+			(Some(row), Some(held)) => row.cmp(held).is_le(),
+			(row, _) => row.is_some(),
+		})
+		.count()
+}
+
 /// Groups the side tabs by `by`.
 pub fn group_by(app: &mut Tern, by: TabGrouping) {
 	if app.session.settings.tab_grouping == by {
