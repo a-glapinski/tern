@@ -285,6 +285,15 @@ enum SortKey {
 }
 
 impl SortKey {
+	/// Tab `tab`'s, titled `title`.
+	fn of(s: &Session, tab: &Tab, title: &str) -> Self {
+		match s.settings.tab_sorting {
+			TabSorting::Manual => Self::Own,
+			TabSorting::Status => Self::Status(s.tab_status(tab)),
+			TabSorting::Name => Self::Title(program::past_glyph(title).to_owned()),
+		}
+	}
+
 	fn cmp(&self, other: &Self) -> Ordering {
 		match (self, other) {
 			(Self::Status(a), Self::Status(b)) => a.cmp(b),
@@ -525,17 +534,27 @@ pub fn ordered(app: &Tern) -> bool {
 		|| settings.tab_grouping == TabGrouping::Session && settings.tab_sorting == TabSorting::Manual
 }
 
-/// How many of `rows`, the tabs a sorted group shows, tab `tab` goes after
-/// once it joins them: as its session's last, it follows its equals.
-pub fn sorted_after(app: &Tern, tab: u64, rows: impl Iterator<Item = u64>) -> usize {
-	let sort = |id| app.vtabs.shown.get(&id).map(|listed| &listed.sort.shown);
-	let held = sort(tab);
+/// How many of `rows`, the tabs session `space`'s sorted group shows, tab
+/// `tab` goes after once it moves there ([`relist`]): as the session's last,
+/// it follows its equals.
+pub fn sorted_after(app: &Tern, tab: u64, space: u64, rows: impl Iterator<Item = u64>) -> usize {
+	let s = &app.session;
+	let Some(tab) = s.tab_by_id(tab) else {
+		return 0;
+	};
+	// Titled as it will be there: a name it shares with its session stays.
+	let tab = Tab { space, ..tab.clone() };
+	let held = SortKey::of(s, &tab, &Face::of(s, &app.plugins, &tab).title);
+	let sort = |row| app.vtabs.shown.get(&row).map(|listed| &listed.sort.shown);
 	rows
-		.take_while(|&row| match (sort(row), held) {
-			(Some(row), Some(held)) => row.cmp(held).is_le(),
-			(row, _) => row.is_some(),
-		})
+		.take_while(|&row| sort(row).is_some_and(|row| row.cmp(&held).is_le()))
 		.count()
+}
+
+/// Lists tab `tab`, just moved to another session, by what it is now rather
+/// than once that held.
+pub fn relist(app: &mut Tern, tab: u64) {
+	app.vtabs.shown.remove(&tab);
 }
 
 /// Groups the side tabs by `by`.
@@ -772,11 +791,7 @@ fn arrange(app: &mut Tern, faces: &HashMap<u64, Face>) {
 	};
 	for tab in &s.tabs {
 		let (key, unread) = (s.group_key(tab), s.group_unread(tab));
-		let sort = match by.1 {
-			TabSorting::Manual => SortKey::Own,
-			TabSorting::Status => SortKey::Status(s.tab_status(tab)),
-			TabSorting::Name => SortKey::Title(program::past_glyph(&faces[&tab.id].title).to_owned()),
-		};
+		let sort = SortKey::of(s, tab, &faces[&tab.id].title);
 		let listed = match before.remove(&tab.id) {
 			Some(mut was) => {
 				if unread {
@@ -1078,6 +1093,11 @@ enum Part {
 	Head(GroupKey),
 	/// A host's head, whose element lasts as long as it is listed.
 	Host(NodeId),
+}
+
+/// The list's heads and rows.
+pub fn nodes(app: &Tern) -> impl Iterator<Item = NodeId> {
+	parts(app).into_iter().map(|(_, node)| node)
 }
 
 fn parts(app: &Tern) -> Vec<(Part, NodeId)> {
